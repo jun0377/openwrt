@@ -38,7 +38,7 @@ function _log() {
 
 ncm_log_init
 
-[ -n "$INCLUDE_ONLY" ] || {
+[ "$1" = "--disable" ] || [ -n "$INCLUDE_ONLY" ] || {
 	
 	_log "Init..."
 
@@ -200,6 +200,9 @@ proto_ncm_setup() {
 
 	# 检查sysfs中是否已有模组对应信息
 	config_load sim
+	local enable=$(uci -q get sim.$ifname.enable)
+	local sim_disabled=0
+	[ -n "$enable" ] && [ "$enable" != "1" ] && [ "$enable" != "true" ] && sim_disabled=1
     config_get sysfs "$ifname" usb
 	[ -z "$sysfs" ] && {
 		_log "$ifname sysfs is not defined! (uci get sim.$ifname.usb)" 
@@ -210,6 +213,11 @@ proto_ncm_setup() {
 	}
     [ ! -d "$sysfs" ] && {
 		_log "$ifname sysfs is not exist! sysfs:${sysfs}"
+		if [ "$sim_disabled" = "1" ]; then
+			_log "$ifname is disabled, skip dial retry"
+			proto_block_restart "$ifname"
+			return 1
+		fi
 		sleep 15
 		# # 设备不在位: 标记不可用并阻止 netifd 重启, 不再重试
 		# proto_set_available "$ifname" 0
@@ -238,6 +246,11 @@ proto_ncm_setup() {
 	ttyUSB=$(ls "$sysfs/$ttyUSB" | grep ttyUSB)
 	[ -z "$ttyUSB" ] && {
 		_log "$ifname can not find ttyUSB in $sysfs/$ttyUSB"
+		if [ "$sim_disabled" = "1" ]; then
+			_log "$ifname is disabled, skip dial retry"
+			proto_block_restart "$ifname"
+			return 1
+		fi
 		# 设备不在位: 标记不可用并阻止 netifd 重启, 不再重试
 		# proto_set_available "$ifname" 0
 		# proto_block_restart "$ifname"
@@ -307,18 +320,20 @@ proto_ncm_setup() {
 		interface="$_saved_interface"
 	}
 
-	# 模组初始化,源码:submodules/openmptcprouter-feeds/omr-tracker/files/usr/share/omr/lib/modules/34663301/34663301.sh
-	atcmd_init ${ttyUSB}
-
-	# 模组未使能,直接退出并不再重新尝试拨号, uci get sim.sim1.enable
-	local enable=$(uci -q get sim.$ifname.enable)
-	[ -n "$enable" ] && [ "$enable" != "1" ] && [ "$enable" != "true" ] && {
-		_log "ifname:${ifname} sim is disabled by user, exit"
+	# 模组未使能: 关闭模组自动拨号并清除 PDP/IP, 不启动 tracker, 不再尝试拨号
+	if [ "$sim_disabled" = "1" ]; then
+		_log "ifname:${ifname} sim is disabled by user, stop modem dial and exit"
+		if command -v atcmd_disable_dial >/dev/null 2>&1; then
+			atcmd_disable_dial ${ttyUSB}
+		fi
 		rm -f "/tmp/tracker-sim/sim/${ifname}/dial_fail"
-		sim_procd_start "${ifname}"
+		rm -rf "/tmp/tracker-sim/${ifname}"
 		proto_block_restart "$ifname"
 		return 1
-	}
+	fi
+
+	# 模组初始化,源码:submodules/openmptcprouter-feeds/omr-tracker/files/usr/share/omr/lib/modules/34663301/34663301.sh
+	atcmd_init ${ttyUSB}
 
 	_log "ifname:${ifname} before atcmd_dial"
 
@@ -415,6 +430,48 @@ proto_ncm_teardown() {
 
 	_log "ifname:${ifname} interface:${interface} device:${device} Exit teardown"
 }
+
+# 链路禁用: 停止 tracker-sim, 关闭模组拨号并清除模组 IP, 清理临时状态
+if [ "$1" = "--disable" ]; then
+	name="$2"
+	_log "disable ${name}"
+	[ -n "$name" ] || exit 1
+	. /lib/functions.sh
+
+	# 先停止 tracker-sim, 释放 AT 串口
+	sim_procd_stop "$name"
+
+	config_load sim
+	config_get sysfs "$name" usb
+	config_get ttyUSB "$name" ttyUSB
+	if [ -n "$sysfs" ] && [ -d "$sysfs" ] && [ -n "$ttyUSB" ] && [ -d "$sysfs/$ttyUSB" ]; then
+		ttynode=$(ls "$sysfs/$ttyUSB" 2>/dev/null | grep ttyUSB | head -n 1)
+		if [ -n "$ttynode" ]; then
+			ifname="$name"
+			ttyUSB="/dev/${ttynode}"
+			interface=$(ls "$sysfs"/*/net/ 2>/dev/null | head -n 1)
+			VID=$(cat "/sys/bus/usb/devices/$(basename "$sysfs")/idVendor" 2>/dev/null)
+			PID=$(cat "/sys/bus/usb/devices/$(basename "$sysfs")/idProduct" 2>/dev/null)
+			ATCMD_FILE="/usr/share/omr/lib/modules/${VID}${PID}/${VID}${PID}.sh"
+			if [ -n "$VID" ] && [ -n "$PID" ] && [ -f "$ATCMD_FILE" ]; then
+				_saved_ttyUSB="$ttyUSB"
+				_saved_interface="$interface"
+				. "$ATCMD_FILE" "$ifname"
+				ttyUSB="$_saved_ttyUSB"
+				interface="$_saved_interface"
+				if command -v atcmd_disable_dial >/dev/null 2>&1; then
+					atcmd_disable_dial "$ttyUSB"
+				fi
+			else
+				_log "disable ${name}: ${ATCMD_FILE} not found"
+			fi
+		fi
+	fi
+
+	rm -rf "/tmp/tracker-sim/${name}"
+	rm -rf "/tmp/tracker-sim/sim/${name}"
+	exit 0
+fi
 
 # 如果不是仅包含模式则注册NCM协议
 [ -n "$INCLUDE_ONLY" ] || {
